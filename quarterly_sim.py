@@ -201,8 +201,11 @@ def main(model, seed=None):
     values_by_quarter = {key: [] for key in keys}
     stock_pct_by_quarter = {key: [] for key in keys}
     variable_withdrawals = []
+    withdrawal_estimates = []
+    projected_2033_values = []
     final_values = []
     failures = 0
+    failure_count_by_year = {}
     source_totals = {
         year: {source: 0.0 for source in model.RETURN_SOURCES}
         for year in model.tracked_years
@@ -217,8 +220,13 @@ def main(model, seed=None):
                 stock_pct_by_quarter[key].append(path["quarter_stock_pct"][key])
 
         variable_withdrawals.append(path["variable_withdrawal"])
+        withdrawal_estimates.append(path["withdrawal_estimate"])
+        projected_2033_values.append(path["projected_2033"])
         final_values.append(path["final_value"])
         failures += not path["success"]
+        if path["failure_year"] is not None:
+            year = path["failure_year"]
+            failure_count_by_year[year] = failure_count_by_year.get(year, 0) + 1
 
         for year, split in path["return_sources"].items():
             for source, amount in split.items():
@@ -251,6 +259,8 @@ def main(model, seed=None):
     print(f"Successful:        {count - failures:,}")
     print(f"Failed:            {failures:,}")
     print(f"Success Rate:      {(count - failures) / count:.2%}")
+
+    model.print_failures_by_year(failure_count_by_year, count)
     print(f"Median 2042 value: ${statistics.median(final_values):,.2f}")
 
     print()
@@ -279,6 +289,12 @@ def main(model, seed=None):
     print("=" * 70)
 
     model.print_withdrawal_percentiles(variable_withdrawals)
+
+    model.print_withdrawal_spread(
+        variable_withdrawals,
+        withdrawal_estimates,
+        projected_2033_values
+    )
 
     # Return sources are reported by year, the same as the annual sim.
     sources_by_year = {
@@ -357,11 +373,11 @@ def plot_results(
     final_values
 ):
     """
-    Quarterly versions of the annual sims' graphs: 10th/50th/90th
-    percentile portfolio value at each quarter end, and the average
-    percent in stocks at the start of each quarter. The 2033 variable
-    withdrawal by percentile and the return sources by year are the
-    same graphs as the annual sims'.
+    Quarterly versions of the annual sims' graphs, each in its own
+    window: 10th/50th/90th percentile portfolio value at each quarter
+    end, and the average percent in stocks at the start of each quarter.
+    The withdrawal, return-source and distribution graphs are the same
+    as the annual sims'.
     """
 
     # Only needed here, so the sims can be imported without it.
@@ -379,11 +395,15 @@ def plot_results(
         (0.10, "10th percentile", "#86b6ef"),
     ]
 
-    # Constrained layout re-fits the spacing whenever the window is
-    # resized, so labels don't overlap on smaller screens.
-    plt.rcParams.update(model.GRAPH_TEXT_SIZES)
-    figure, ((value_axis, stock_axis), (withdrawal_axis, sources_axis)) = (
-        plt.subplots(2, 2, figsize=(13, 8.5), layout="constrained")
+    # Each graph gets its own window with a numbered caption (see the
+    # sim's new_graph).
+    model.start_figures()
+    portfolio = model.portfolio_title()
+
+    _, value_axis = model.new_graph(
+        "Portfolio Value by Quarter",
+        f"10th, 50th and 90th percentile values of our {portfolio} "
+        f"by quarter"
     )
 
     for percentile, line_label, color in percentile_lines:
@@ -399,13 +419,17 @@ def plot_results(
             label=f"{line_label} (${line[-1] / 1000:,.0f}k at the end)"
         )
 
-    value_axis.set_title("Portfolio value by quarter", loc="left")
     value_axis.set_ylabel("Portfolio value (end of quarter)")
     value_axis.yaxis.set_major_formatter(
         FuncFormatter(lambda value, _: f"${value / 1000:,.0f}k")
     )
     value_axis.set_ylim(bottom=0)
     value_axis.legend(frameon=False)
+
+    _, stock_axis = model.new_graph(
+        "Percent in Stocks by Quarter",
+        f"Average % of our {portfolio} in stocks by quarter"
+    )
 
     stock_line = [
         statistics.mean(stock_pct_by_quarter[key])
@@ -415,9 +439,6 @@ def plot_results(
 
     stock_axis.plot(positions, stock_line, color="#2a78d6", linewidth=2)
 
-    stock_axis.set_title(
-        "Average % of portfolio in stocks (rest in bonds)", loc="left"
-    )
     stock_axis.set_ylabel("% in stocks (start of quarter)")
     stock_axis.set_ylim(0, 100)
 
@@ -431,10 +452,21 @@ def plot_results(
         for side in ("top", "right"):
             axis.spines[side].set_visible(False)
 
-    model.plot_withdrawal_percentiles(withdrawal_axis, variable_withdrawals)
-    model.plot_return_sources(sources_axis, sources_by_year)
+    _, axis = model.new_graph(
+        "2033 Variable Withdrawal by Percentile",
+        f"2033 variable withdrawal (excluding the regular $50k) by "
+        f"percentile of runs for our {portfolio}"
+    )
+    model.plot_withdrawal_percentiles(axis, variable_withdrawals)
 
-    # Same distribution graphs as the annual sims (a second window).
-    model.plot_distributions(variable_withdrawals, final_values)
+    _, axis = model.new_graph(
+        "Where the Returns Came From",
+        f"Average yearly gains from dividends, bond interest and price "
+        f"changes for our {portfolio}"
+    )
+    model.plot_return_sources(axis, sources_by_year)
+
+    # Same final-value distribution graph as the annual sims.
+    model.plot_final_value_distribution(final_values)
 
     plt.show()

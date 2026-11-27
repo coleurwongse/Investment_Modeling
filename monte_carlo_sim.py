@@ -36,6 +36,11 @@ LATER_STOCKS_LIST = INITIAL_STOCKS_LIST
 # rebalanced back to them each year.
 DYNAMIC_PHASE_2_ALLOCATION = True
 
+# Portfolio name used in the graph captions ("Figure 1: ... of our v5
+# portfolio in a normal market scenario"). None = name it after this file
+# ("v5 portfolio" for monte_carlo_sim_portfolio_v5.py).
+PORTFOLIO_NAME = None
+
 
 # ============================================================
 # MARKET SCENARIO (STRESS TEST)
@@ -163,15 +168,19 @@ SCENARIOS = {
 INITIAL_CONTRIBUTION = 150000
 ANNUAL_WITHDRAWAL = 50000
 
-# The 2033 variable withdrawal is determined in two stages:
-# 1. At the beginning of 2031, project the beginning-of-2033
-#    portfolio and establish the allowed withdrawal range.
-# 2. At the beginning of 2033, calculate the withdrawal again
-#    using the actual portfolio, then clamp it to that range.
-# Exception: if the actual beginning-of-2033 portfolio is above
-# WITHDRAWAL_RETAINED_VALUE, everything above it is withdrawn. If that
-# excess is smaller than the regular $50k payment, everything above
-# WITHDRAWAL_RETAINED_FLOOR_VALUE is withdrawn instead. The retained
+# The 2033 variable withdrawal:
+# 1. At the beginning of 2031, each run estimates it: it projects its
+#    2033 balance as if 2031-2032 returns land at the 10th percentile
+#    (the baseline), the 50th (most likely) and the 90th (see
+#    estimate_2033_withdrawal), and applies the withdrawal policy below
+#    to each projected balance. The estimate is only reported; it never
+#    limits the actual withdrawal.
+# 2. At the beginning of 2033, the policy is applied to the actual
+#    balance: if it is above WITHDRAWAL_RETAINED_VALUE, everything
+#    above that is withdrawn (everything above
+#    WITHDRAWAL_RETAINED_FLOOR_VALUE if that excess is smaller than the
+#    regular $50k payment); otherwise the tiered amounts below apply.
+#    The retained
 # balance starts in bonds, and is re-checked every year like any other
 # balance: if bonds alone fall behind the remaining payments, part of
 # it moves into stocks (see determine_later_allocation).
@@ -1720,35 +1729,6 @@ check_allocation(
 # WITHDRAWAL / ALLOCATION POLICY
 # ============================================================
 
-def expected_initial_portfolio_return():
-    """Return the central expected nominal return for 2027-2032."""
-
-    individual_stock_weight = sum(
-        weight
-        for _, weight, *rest in INITIAL_STOCKS_LIST
-    )
-
-    individual_expected = 0.0
-
-    for i, stock_entry in enumerate(INITIAL_STOCKS_LIST):
-        if i < len(initial_annual_returns):
-            mean, _ = stock_distribution_parameters(
-                initial_annual_returns[i]
-            )
-        else:
-            mean = STOCK_TARGET_RETURN
-
-        individual_expected += stock_entry[1] * mean
-
-    return (
-        INITIAL_PERCENT_S_AND_P * SP_MEAN
-        # Seen from 2031, the notes have two years left.
-        + INITIAL_PERCENT_BONDS * note_yield(TBILL_LONG_RUN_RATE, 2)
-        + INITIAL_PERCENT_ASSETS * GOLD_MEAN
-        + individual_expected
-    )
-
-
 def later_equity_baseline():
     """Total S&P + individual-stock weight in the default later mix."""
 
@@ -1788,18 +1768,6 @@ def expected_later_equity_return():
     return expected / total_equity_baseline
 
 
-def project_initial_portfolio_to_2033(portfolio_value):
-    """
-    Project beginning-2031 value to beginning-2033 using central
-    nominal return assumptions and the fixed 2027-2032 allocation.
-    """
-
-    annual_return = expected_initial_portfolio_return()
-
-    # Beginning 2031 -> beginning 2032 -> beginning 2033.
-    return portfolio_value * (1 + annual_return) ** 2
-
-
 def calculate_variable_withdrawal(portfolio_before_withdrawal):
     """Choose the variable withdrawal based on actual funding health.
 
@@ -1831,45 +1799,109 @@ def calculate_variable_withdrawal(portfolio_before_withdrawal):
 
     return WITHDRAWAL_VERY_HEALTHY_AMOUNT
 
-def establish_variable_withdrawal_range(portfolio_at_beginning_2031):
+def variable_withdrawal_for_balance(balance):
     """
-    Set the allowable 2033 variable-withdrawal range using only
-    information available at the beginning of 2031.
+    The 2033 variable withdrawal (excluding the regular $50k) for a
+    beginning-of-2033 balance. Above WITHDRAWAL_RETAINED_VALUE,
+    everything above it is withdrawn (above
+    WITHDRAWAL_RETAINED_FLOOR_VALUE if that excess is under $50k);
+    otherwise the tiered calculate_variable_withdrawal applies.
     """
 
-    projected_2033 = project_initial_portfolio_to_2033(
-        portfolio_at_beginning_2031
+    if balance <= WITHDRAWAL_RETAINED_VALUE:
+        return calculate_variable_withdrawal(balance)
+
+    if balance - WITHDRAWAL_RETAINED_VALUE >= ANNUAL_WITHDRAWAL:
+        retained_value = WITHDRAWAL_RETAINED_VALUE
+    else:
+        retained_value = WITHDRAWAL_RETAINED_FLOOR_VALUE
+
+    return balance - retained_value - ANNUAL_WITHDRAWAL
+
+
+# Percentiles of 2031-2032 returns the 2031 estimate projects: the
+# first is the baseline (a bad-but-plausible two years), then the most
+# likely outcome and a good outcome.
+ESTIMATE_PERCENTILES = (0.10, 0.50, 0.90)
+
+# Simulated two-year runs behind those percentiles, and their own seed
+# (the projection never touches the main simulation's random numbers).
+ESTIMATE_PATHS = 10000
+ESTIMATE_SEED = 2031
+
+_estimate_growth = None
+
+
+def estimate_growth_factors():
+    """
+    {percentile: growth factor} of the phase 1 portfolio over 2031-2032
+    (beginning of 2033 value / beginning of 2031 value), from
+    ESTIMATE_PATHS simulated two-year runs of the same model in normal
+    markets: someone planning in 2031 can't know a crash is coming.
+    Calculated on first use, then reused by every run.
+    """
+
+    global _estimate_growth, RETURN_LOG, MARKET_SCENARIO
+
+    if _estimate_growth is not None:
+        return _estimate_growth
+
+    saved = (
+        random.getstate(), numpy.random.get_state(),
+        RETURN_LOG, MARKET_SCENARIO,
     )
+    random.seed(ESTIMATE_SEED)
+    numpy.random.seed(ESTIMATE_SEED)
+    RETURN_LOG = None
+    MARKET_SCENARIO = "normal"
 
-    projected_withdrawal = calculate_variable_withdrawal(
-        projected_2033
-    )
+    try:
+        growths = []
+        for _ in range(ESTIMATE_PATHS):
+            tbill_rate = TBILL_LONG_RUN_RATE
+            growth = 1.0
+            for year in (2031, 2032):
+                annual_return, tbill_rate = calculate_return(
+                    initial_annual_returns,
+                    INITIAL_STOCKS_LIST,
+                    INITIAL_PERCENT_S_AND_P,
+                    INITIAL_PERCENT_BONDS,
+                    INITIAL_PERCENT_ASSETS,
+                    tbill_rate,
+                    year=year
+                )
+                growth *= 1 + annual_return
+            growths.append(growth)
+    finally:
+        random_state, numpy_state, RETURN_LOG, MARKET_SCENARIO = saved
+        random.setstate(random_state)
+        numpy.random.set_state(numpy_state)
 
-    return (
-        WITHDRAWAL_MINIMUM_AMOUNT,
-        max(
-            WITHDRAWAL_MINIMUM_AMOUNT,
-            projected_withdrawal
-        ),
-        projected_2033
-    )
+    _estimate_growth = {
+        percentile: percentile_value(growths, percentile)
+        for percentile in ESTIMATE_PERCENTILES
+    }
+    return _estimate_growth
 
 
-def clamp_variable_withdrawal(
-    actual_portfolio,
-    lower_bound,
-    upper_bound
-):
-    """Recalculate the 2033 withdrawal and keep it inside its 2031 range."""
+def estimate_2033_withdrawal(portfolio_at_beginning_2031):
+    """
+    The beginning-of-2031 estimate, using only what is known then.
 
-    candidate = calculate_variable_withdrawal(
-        actual_portfolio
-    )
+    Returns:
+        ({percentile: projected 2033 balance},
+         {percentile: estimated 2033 variable withdrawal})
+    """
 
-    return max(
-        lower_bound,
-        min(candidate, upper_bound)
-    )
+    projected = {
+        percentile: portfolio_at_beginning_2031 * growth
+        for percentile, growth in estimate_growth_factors().items()
+    }
+    withdrawals = {
+        percentile: variable_withdrawal_for_balance(balance)
+        for percentile, balance in projected.items()
+    }
+    return projected, withdrawals
 
 
 def required_starting_balance(
@@ -2195,26 +2227,24 @@ def simulate_path(verbose=False):
         current_year += 1
 
     # --------------------------------------------------------
-    # Beginning of 2031: establish variable-withdrawal range
+    # Beginning of 2031: estimate the 2033 variable withdrawal
     # --------------------------------------------------------
 
-    # The 2033 variable withdrawal range is not allowed to use
-    # information from 2031-2032 future outcomes. It is established
-    # exactly at the beginning of 2031.
-    (
-        variable_withdrawal_low,
-        variable_withdrawal_high,
-        projected_2033_value
-    ) = establish_variable_withdrawal_range(
+    # Uses only what is known at the beginning of 2031.
+    projected_2033, withdrawal_estimate = estimate_2033_withdrawal(
         portfolio_value
     )
 
-    log()
-    log(
-        f"Beginning of 2031: projected 2033 value "
-        f"${projected_2033_value:,.0f}; allowed variable withdrawal "
-        f"${variable_withdrawal_low:,.0f} - ${variable_withdrawal_high:,.0f}"
+    def by_percentile(values):
+        return " / ".join(f"${values[p]:,.0f}" for p in ESTIMATE_PERCENTILES)
+
+    percentile_labels = " / ".join(
+        f"{p:.0%}" for p in ESTIMATE_PERCENTILES
     )
+    log()
+    log(f"Beginning of 2031 estimate ({percentile_labels} percentile returns):")
+    log(f"  projected 2033 value:    {by_percentile(projected_2033)}")
+    log(f"  2033 variable withdrawal: {by_percentile(withdrawal_estimate)}")
     log()
 
     # --------------------------------------------------------
@@ -2255,32 +2285,17 @@ def simulate_path(verbose=False):
     # Above the retained value: withdraw the excess, which leaves
     # enough for bonds alone to fund the remaining payments. The
     # regular 2033 $50k payment comes out of that excess, so the
-    # variable portion is whatever is left over. If the excess is
-    # under $50k, withdraw everything above the lower floor instead.
-    # Otherwise use the tiered policy clamped to the range set in 2031.
+    # variable portion is whatever is left over. Otherwise use the
+    # tiered policy. Not limited by the 2031 estimate.
     all_bonds_after_2033 = portfolio_value > WITHDRAWAL_RETAINED_VALUE
     portfolio_2033 = portfolio_value
 
-    if all_bonds_after_2033:
-        if (
-            portfolio_value - WITHDRAWAL_RETAINED_VALUE
-            >= ANNUAL_WITHDRAWAL
-        ):
-            retained_value = WITHDRAWAL_RETAINED_VALUE
-        else:
-            retained_value = WITHDRAWAL_RETAINED_FLOOR_VALUE
-
-        actual_variable_withdrawal = (
-            portfolio_value
-            - retained_value
-            - ANNUAL_WITHDRAWAL
-        )
-    else:
-        actual_variable_withdrawal = clamp_variable_withdrawal(
-            portfolio_value,
-            variable_withdrawal_low,
-            variable_withdrawal_high
-        )
+    actual_variable_withdrawal = variable_withdrawal_for_balance(
+        portfolio_value
+    )
+    retained_value = (
+        portfolio_value - actual_variable_withdrawal - ANNUAL_WITHDRAWAL
+    )
 
     log()
     log(f"Beginning of 2033: ${portfolio_value:,.2f}")
@@ -2413,11 +2428,8 @@ def simulate_path(verbose=False):
         "variable_withdrawal": actual_variable_withdrawal,
         "all_bonds_after_2033": all_bonds_after_2033,
         "portfolio_2033": portfolio_2033,
-        "projected_2033": projected_2033_value,
-        "variable_withdrawal_range": (
-            variable_withdrawal_low,
-            variable_withdrawal_high
-        ),
+        "projected_2033": projected_2033,
+        "withdrawal_estimate": withdrawal_estimate,
     }
 
 
@@ -2453,6 +2465,8 @@ def main():
     final_values = []
     successful_final_values = []
     variable_withdrawal_values = []
+    withdrawal_estimates = []
+    projected_2033_values = []
     went_all_bonds = []
     portfolio_2033_values = []
 
@@ -2476,6 +2490,8 @@ def main():
             failure_count_by_year[path["failure_year"]] += 1
 
         variable_withdrawal_values.append(path["variable_withdrawal"])
+        withdrawal_estimates.append(path["withdrawal_estimate"])
+        projected_2033_values.append(path["projected_2033"])
         went_all_bonds.append(path["all_bonds_after_2033"])
         portfolio_2033_values.append(path["portfolio_2033"])
 
@@ -2647,36 +2663,7 @@ def main():
     # FAILURE YEARS
     # ============================================================
 
-    print()
-    print("=" * 70)
-    print("FAILURES BY YEAR")
-    print("=" * 70)
-
-    if failure_count_by_year:
-
-        for year in sorted(
-            failure_count_by_year
-        ):
-
-            count = failure_count_by_year[
-                year
-            ]
-
-            percentage = (
-                count
-                / num_times
-                * 100
-            )
-
-            print(
-                f"{year}: "
-                f"{count:,} failures "
-                f"({percentage:.2f}%)"
-            )
-
-    else:
-
-        print("No failures.")
+    print_failures_by_year(failure_count_by_year, num_times)
 
 
     # ============================================================
@@ -2755,6 +2742,12 @@ def main():
 
     print_withdrawal_percentiles(variable_withdrawal_values)
 
+    print_withdrawal_spread(
+        variable_withdrawal_values,
+        withdrawal_estimates,
+        projected_2033_values
+    )
+
     sources_by_year = {
         year: {
             source: amount / num_times
@@ -2777,6 +2770,157 @@ def main():
 # ============================================================
 # 2033 WITHDRAWAL PERCENTILES
 # ============================================================
+
+def print_failures_by_year(failure_count_by_year, runs):
+    """
+    Table of the % of all runs that ran out of money in each year
+    (every year from the first withdrawal on, including years with
+    none), and the running total failed by the end of that year.
+    """
+
+    print()
+    print("=" * 70)
+    print("FAILURES BY YEAR (% of all runs)")
+    print("=" * 70)
+
+    if not failure_count_by_year:
+        print("No failures.")
+        return
+
+    first_year = min(min(failure_count_by_year), 2033)
+    print(f"{'year':6s}{'failures':>10s}{'% of runs':>12s}{'total so far':>15s}")
+
+    total = 0
+    for year in tracked_years:
+        if year < first_year:
+            continue
+        count = failure_count_by_year.get(year, 0)
+        total += count
+        print(
+            f"{year:<6d}{count:>10,}{count / runs:>12.2%}{total / runs:>15.2%}"
+        )
+
+
+def print_withdrawal_spread(withdrawals, estimates, projected_2033):
+    """
+    Print how spread out the middle 50% of 2033 variable withdrawals is,
+    and how the estimate each run made at the beginning of 2031 compares
+    (see estimate_2033_withdrawal).
+
+    withdrawals:     each run's 2033 variable withdrawal
+    estimates:       each run's {percentile: estimated withdrawal}
+    projected_2033:  each run's {percentile: projected 2033 balance}
+    """
+
+    def dollars(amount):
+        sign = "-" if round(amount) < 0 else ""
+        return f"{sign}${abs(amount):,.0f}"
+
+    # --------------------------------------------------------
+    # Middle 50% of runs (25th to 75th percentile)
+    # --------------------------------------------------------
+
+    p25 = percentile_value(withdrawals, 0.25)
+    p75 = percentile_value(withdrawals, 0.75)
+    middle = [w for w in withdrawals if p25 <= w <= p75]
+    middle_mean = statistics.mean(middle)
+    middle_variance = statistics.pvariance(middle) if len(middle) > 1 else 0.0
+
+    print()
+    print("=" * 70)
+    print("2033 VARIABLE WITHDRAWAL: MIDDLE 50% OF RUNS (25th-75th pct)")
+    print("=" * 70)
+    print(f"25th percentile:        {dollars(p25)}")
+    print(f"75th percentile:        {dollars(p75)}")
+    print(f"Gap (75th - 25th):      {dollars(p75 - p25)}")
+    print(f"Mean of those runs:     {dollars(middle_mean)}")
+    print(
+        f"Standard deviation:     {dollars(math.sqrt(middle_variance))} "
+        f"(variance {middle_variance:,.0f} $^2)"
+    )
+    print(
+        f"Mean distance from mean: "
+        f"{dollars(statistics.mean(abs(w - middle_mean) for w in middle))}"
+    )
+
+    # --------------------------------------------------------
+    # The 2031 estimate
+    # --------------------------------------------------------
+
+    runs = len(withdrawals)
+    low_p, mid_p, high_p = ESTIMATE_PERCENTILES
+
+    def column(values, percentile):
+        return dollars(statistics.mean(v[percentile] for v in values))
+
+    print()
+    print("=" * 70)
+    print("2033 VARIABLE WITHDRAWAL ESTIMATED IN 2031")
+    print("=" * 70)
+    print("Each run projects its 2033 balance from its 2031 value, as if")
+    print("2031-2032 returns land at these percentiles (averages over runs):")
+    print(
+        f"{'':26s}{f'{low_p:.0%} (baseline)':>15s}"
+        f"{f'{mid_p:.0%} (likely)':>15s}{f'{high_p:.0%}':>12s}"
+    )
+    print(
+        f"{'Projected 2033 balance':26s}"
+        f"{column(projected_2033, low_p):>15s}"
+        f"{column(projected_2033, mid_p):>15s}"
+        f"{column(projected_2033, high_p):>12s}"
+    )
+    print(
+        f"{'Estimated withdrawal':26s}"
+        f"{column(estimates, low_p):>15s}"
+        f"{column(estimates, mid_p):>15s}"
+        f"{column(estimates, high_p):>12s}"
+    )
+
+    below = sum(w < e[low_p] for w, e in zip(withdrawals, estimates))
+    above = sum(w > e[high_p] for w, e in zip(withdrawals, estimates))
+    within = runs - below - above
+    gaps = [w - e[mid_p] for w, e in zip(withdrawals, estimates)]
+    bias = statistics.mean(gaps)
+
+    print(f"Accuracy of the {mid_p:.0%} (likely) estimate:")
+    print(
+        f"  average error:  {dollars(statistics.mean(abs(g) for g in gaps))} "
+        f"(how far the actual withdrawal was from the estimate, either way)"
+    )
+    print(
+        f"  average bias:   {dollars(bias)} (actual minus estimate: "
+        f"{'too low' if bias > 0 else 'too high'} by this much on average)"
+    )
+
+    # Specificity: how narrow each run's own 10%-90% estimate is,
+    # compared with the 10th-90th percentile spread of all runs.
+    widths = [e[high_p] - e[low_p] for e in estimates]
+    overall = (
+        percentile_value(withdrawals, high_p)
+        - percentile_value(withdrawals, low_p)
+    )
+    print(f"Specificity of the {low_p:.0%}-{high_p:.0%} estimate:")
+    print(
+        f"  average width of a run's estimate:   "
+        f"{dollars(statistics.mean(widths))}"
+    )
+    print(
+        f"  {low_p:.0%}-{high_p:.0%} spread across all runs:     "
+        f"{dollars(overall)}"
+        + (
+            f" (each run's estimate is "
+            f"{1 - statistics.mean(widths) / overall:.0%} narrower)"
+            if overall > 0 else ""
+        )
+    )
+    print(
+        f"  actual withdrawal inside the run's estimate: {within / runs:.1%} "
+        f"(aim: {high_p - low_p:.0%})"
+    )
+    print(f"    below the {low_p:.0%} baseline: {below / runs:6.1%}")
+    print(f"    above the {high_p:.0%} estimate: {above / runs:6.1%} (not capped)")
+    print("=" * 70)
+
 
 def print_withdrawal_percentiles(withdrawals):
     """
@@ -2810,9 +2954,6 @@ def plot_withdrawal_percentiles(axis, withdrawals):
         linewidth=2
     )
 
-    axis.set_title(
-        "2033 variable withdrawal by percentile (excl. the $50k)", loc="left"
-    )
     axis.set_xlabel("Percentile of runs")
     axis.set_ylabel("Variable withdrawal")
     axis.yaxis.set_major_formatter(
@@ -2944,9 +3085,6 @@ def plot_return_sources(axis, sources_by_year):
         )
 
     axis.axhline(0, color="#52514e", linewidth=0.8)
-    axis.set_title(
-        "Where the returns came from (average $ per year)", loc="left"
-    )
     axis.set_xlabel("Year")
     axis.set_ylabel("Average gain")
     axis.yaxis.set_major_formatter(FuncFormatter(
@@ -2972,7 +3110,7 @@ def short_dollars(amount):
     return f"${amount / 1000:,.0f}k"
 
 
-def plot_histogram(axis, values, title, xlabel):
+def plot_histogram(axis, values, xlabel):
     """
     Bar graph of how often each value happened: the percent of runs
     in each HISTOGRAM_BIN_WIDTH-wide range.
@@ -3016,11 +3154,10 @@ def plot_histogram(axis, values, title, xlabel):
             f"{above:.1f}% of runs\nabove {short_dollars(high)}",
             (high + width / 2, above), xytext=(0, 4),
             textcoords="offset points", ha="right", va="bottom",
-            fontsize=8, color="#52514e"
+            fontsize=13, color="#52514e"
         )
         high += width
 
-    axis.set_title(title, loc="left")
     axis.set_xlabel(xlabel)
     axis.set_ylabel("% of runs")
     axis.xaxis.set_major_formatter(
@@ -3033,29 +3170,20 @@ def plot_histogram(axis, values, title, xlabel):
         axis.spines[side].set_visible(False)
 
 
-def plot_distributions(variable_withdrawals, final_values):
+def plot_final_value_distribution(final_values):
     """
-    A second window with how often each 2033 variable withdrawal and
-    each 2042 portfolio value happened across all runs. Failed runs
-    count as $0 in the final-value graph.
+    Graph of how often each final portfolio value happened across all
+    runs. Failed runs count as $0.
     """
 
-    import matplotlib.pyplot as plt
-
-    figure, (withdrawal_axis, final_axis) = plt.subplots(
-        1, 2, figsize=(13, 4.8), layout="constrained"
-    )
-
-    plot_histogram(
-        withdrawal_axis,
-        variable_withdrawals,
-        "2033 variable withdrawals",
-        "Variable withdrawal (excl. the $50k)"
+    _, axis = new_graph(
+        "Final Value Distribution",
+        f"Distribution of final ({tracked_years[-1]}) values of our "
+        f"{portfolio_title()}"
     )
     plot_histogram(
-        final_axis,
+        axis,
         final_values,
-        f"Final portfolio values ({tracked_years[-1]})",
         "Portfolio value (failed runs = $0)"
     )
 
@@ -3079,14 +3207,102 @@ HISTOGRAM_CLIP_PERCENTILE = 0.99
 
 # Text sizes for the graph window (matplotlib's defaults crowd a
 # four-graph window on a laptop screen).
+# Large enough to read when a graph is shrunk into a document.
 GRAPH_TEXT_SIZES = {
-    "font.size": 9,
-    "axes.titlesize": 10,
-    "axes.labelsize": 9,
-    "xtick.labelsize": 8,
-    "ytick.labelsize": 8,
-    "legend.fontsize": 8,
+    "font.size": 16,
+    "axes.titlesize": 18,
+    "axes.labelsize": 16,
+    "xtick.labelsize": 14,
+    "ytick.labelsize": 14,
+    "legend.fontsize": 14,
 }
+
+# Size of each graph window / image, in inches, and the caption's line
+# length in characters before it wraps.
+GRAPH_SIZE = (11, 7)
+GRAPH_CAPTION_WIDTH = 70
+
+
+def portfolio_title():
+    """
+    The portfolio's name in the graph captions: PORTFOLIO_NAME, or one
+    made from this file's name ("v5 portfolio").
+    """
+
+    if PORTFOLIO_NAME:
+        return PORTFOLIO_NAME
+
+    import os
+
+    stem = os.path.splitext(os.path.basename(__file__))[0]
+    words = [
+        word for word in stem.replace("monte_carlo_sim", "").split("_")
+        if word
+    ]
+    if not words:
+        return "base portfolio"
+    if words[0] == "portfolio":
+        words = words[1:] + ["portfolio"]
+    return " ".join(words)
+
+
+def scenario_phrase():
+    """"a normal market scenario", or e.g. "a banking collapse scenario (2031)"."""
+
+    if MARKET_SCENARIO == "normal":
+        return "a normal market scenario"
+
+    name = MARKET_SCENARIO.replace("_", " ")
+    if name.startswith("us "):
+        name = "US " + name[3:]
+    article = "an" if name[0] in "aeiou" else "a"
+
+    last_year = SCENARIO_START_YEAR + SCENARIO_LENGTH - 1
+    years = (
+        f"{SCENARIO_START_YEAR}" if SCENARIO_LENGTH == 1
+        else f"{SCENARIO_START_YEAR}-{last_year}"
+    )
+    return f"{article} {name} scenario ({years})"
+
+
+# Figure number of the last graph drawn (see start_figures / new_graph).
+_figure_number = 0
+
+
+def start_figures():
+    """Number the next graphs from Figure 1 again."""
+    global _figure_number
+    _figure_number = 0
+
+
+def new_graph(name, caption):
+    """
+    A new window (figure) for one graph, titled
+    "Figure N: <caption> in <scenario>". Graphs are numbered in the
+    order they're drawn since start_figures(). The window is named
+    `name` (the scenario runner also uses it as the file name).
+
+    Returns:
+        (figure, axis)
+    """
+
+    global _figure_number
+
+    import textwrap
+    import matplotlib.pyplot as plt
+
+    plt.rcParams.update(GRAPH_TEXT_SIZES)
+    _figure_number += 1
+
+    # Constrained layout re-fits the spacing whenever the window is
+    # resized, so labels don't overlap on smaller screens.
+    figure, axis = plt.subplots(
+        figsize=GRAPH_SIZE, layout="constrained", num=name
+    )
+
+    title = f"Figure {_figure_number}: {caption} in {scenario_phrase()}"
+    axis.set_title(textwrap.fill(title, GRAPH_CAPTION_WIDTH), loc="left")
+    return figure, axis
 
 
 def plot_results(
@@ -3097,15 +3313,14 @@ def plot_results(
     final_values
 ):
     """
-    Four line graphs: the 10th/50th/90th percentile portfolio value by
-    year, the average percent of the portfolio in stocks by year (S&P
-    500 plus individual stocks and funds; the rest is bonds), the 2033
-    variable withdrawal by percentile, and the average $ gained from
-    dividends, bond interest and price changes by year. Failed paths
-    count as $0 in the first graph and are left out of the second.
-
-    A second window shows how often each 2033 variable withdrawal and
-    each 2042 portfolio value happened (see plot_distributions).
+    Five graphs, each in its own window: the 10th/50th/90th percentile
+    portfolio value by year, the average percent of the portfolio in
+    stocks by year (S&P 500 plus individual stocks and funds; the rest
+    is bonds), the 2033 variable withdrawal by percentile, the average
+    $ gained from dividends, bond interest and price changes by year,
+    and how often each final value happened (see
+    plot_final_value_distribution). Failed paths count as $0 in the
+    value graphs and are left out of the stock percentage.
     """
 
     # Only needed here, so the optimizer can import this file without it.
@@ -3120,16 +3335,17 @@ def plot_results(
         (0.10, "10th percentile", "#86b6ef"),
     ]
 
-    # Constrained layout re-fits the spacing whenever the window is
-    # resized, so labels don't overlap on smaller screens.
-    plt.rcParams.update(GRAPH_TEXT_SIZES)
-    figure, ((value_axis, stock_axis), (withdrawal_axis, sources_axis)) = (
-        plt.subplots(2, 2, figsize=(13, 8.5), layout="constrained")
-    )
-
     # --------------------------------------------------------
     # Portfolio value percentiles
     # --------------------------------------------------------
+
+    start_figures()
+
+    _, value_axis = new_graph(
+        "Portfolio Value by Year",
+        f"10th, 50th and 90th percentile values of our {portfolio_title()} "
+        f"by year"
+    )
 
     for percentile, label, color in percentile_lines:
         line = [
@@ -3145,7 +3361,6 @@ def plot_results(
             label=f"{label} (${line[-1] / 1000:,.0f}k in {years[-1]})"
         )
 
-    value_axis.set_title("Portfolio value by year", loc="left")
     value_axis.set_ylabel("Portfolio value")
     value_axis.yaxis.set_major_formatter(
         FuncFormatter(lambda value, _: f"${value / 1000:,.0f}k")
@@ -3156,6 +3371,11 @@ def plot_results(
     # --------------------------------------------------------
     # Percent in stocks
     # --------------------------------------------------------
+
+    _, stock_axis = new_graph(
+        "Percent in Stocks by Year",
+        f"Average % of our {portfolio_title()} in stocks by year"
+    )
 
     stock_line = [
         100 * statistics.mean(stock_weights_by_year[year])
@@ -3168,9 +3388,6 @@ def plot_results(
         marker="o", markersize=4
     )
 
-    stock_axis.set_title(
-        "Average % of portfolio in stocks (rest in bonds)", loc="left"
-    )
     stock_axis.set_ylabel("% in stocks")
     stock_axis.set_ylim(0, 100)
 
@@ -3183,10 +3400,21 @@ def plot_results(
         for side in ("top", "right"):
             axis.spines[side].set_visible(False)
 
-    plot_withdrawal_percentiles(withdrawal_axis, variable_withdrawals)
-    plot_return_sources(sources_axis, sources_by_year)
+    _, axis = new_graph(
+        "2033 Variable Withdrawal by Percentile",
+        f"2033 variable withdrawal (excluding the regular $50k) by "
+        f"percentile of runs for our {portfolio_title()}"
+    )
+    plot_withdrawal_percentiles(axis, variable_withdrawals)
 
-    plot_distributions(variable_withdrawals, final_values)
+    _, axis = new_graph(
+        "Where the Returns Came From",
+        f"Average yearly gains from dividends, bond interest and price "
+        f"changes for our {portfolio_title()}"
+    )
+    plot_return_sources(axis, sources_by_year)
+
+    plot_final_value_distribution(final_values)
 
     plt.show()
 
