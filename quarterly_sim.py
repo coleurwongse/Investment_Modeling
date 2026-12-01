@@ -402,8 +402,7 @@ def plot_results(
 
     _, value_axis = model.new_graph(
         "Portfolio Value by Quarter",
-        f"10th, 50th and 90th percentile values of our {portfolio} "
-        f"by quarter"
+        f"Percentile values of our {portfolio} by quarter"
     )
 
     for percentile, line_label, color in percentile_lines:
@@ -419,7 +418,7 @@ def plot_results(
             label=f"{line_label} (${line[-1] / 1000:,.0f}k at the end)"
         )
 
-    value_axis.set_ylabel("Portfolio value (end of quarter)")
+    value_axis.set_ylabel("Portfolio value")
     value_axis.yaxis.set_major_formatter(
         FuncFormatter(lambda value, _: f"${value / 1000:,.0f}k")
     )
@@ -427,7 +426,7 @@ def plot_results(
     value_axis.legend(frameon=False)
 
     _, stock_axis = model.new_graph(
-        "Percent in Stocks by Quarter",
+        "Percent of Portfolio in Stocks",
         f"Average % of our {portfolio} in stocks by quarter"
     )
 
@@ -453,14 +452,13 @@ def plot_results(
             axis.spines[side].set_visible(False)
 
     _, axis = model.new_graph(
-        "2033 Variable Withdrawal by Percentile",
-        f"2033 variable withdrawal (excluding the regular $50k) by "
-        f"percentile of runs for our {portfolio}"
+        "Variable Withdrawals by Percentile",
+        f"2033 variable withdrawal by percentile of runs for our {portfolio}"
     )
     model.plot_withdrawal_percentiles(axis, variable_withdrawals)
 
     _, axis = model.new_graph(
-        "Where the Returns Came From",
+        "Sources of Returns",
         f"Average yearly gains from dividends, bond interest and price "
         f"changes for our {portfolio}"
     )

@@ -36,6 +36,13 @@ LATER_STOCKS_LIST = INITIAL_STOCKS_LIST
 # rebalanced back to them each year.
 DYNAMIC_PHASE_2_ALLOCATION = True
 
+# With the dynamic allocation, a run that falls behind (bonds alone can
+# no longer fund its remaining payments) aims this much above what it
+# needs, taking a larger stock share, so a stretch of lower returns
+# doesn't leave it just short of the last payment. Runs that stay on
+# track are unaffected and stay 100% in bonds.
+PHASE_2_DANGER_BUFFER = 25000
+
 # Portfolio name used in the graph captions ("Figure 1: ... of our v5
 # portfolio in a normal market scenario"). None = name it after this file
 # ("v5 portfolio" for monte_carlo_sim_portfolio_v5.py).
@@ -2063,10 +2070,12 @@ def determine_later_allocation(
     # Otherwise interpolate between the all-bond and all-stock funding
     # cases. A portfolio only slightly short of the all-bond requirement
     # gets a small stock allocation; a much larger shortfall gets a
-    # correspondingly stronger stock concentration.
+    # correspondingly stronger stock concentration. Since this run has
+    # fallen behind, it aims PHASE_2_DANGER_BUFFER above the all-bond
+    # requirement rather than exactly at it.
     else:
         stock_weight = (
-            bond_required - portfolio_value
+            bond_required + PHASE_2_DANGER_BUFFER - portfolio_value
         ) / (
             bond_required - equity_required
         )
@@ -3156,7 +3165,7 @@ def plot_histogram(axis, values, xlabel):
             f"{above:.1f}% of runs\nabove {short_dollars(high)}",
             (high + width / 2, above), xytext=(0, 4),
             textcoords="offset points", ha="right", va="bottom",
-            fontsize=13, color="#52514e"
+            fontsize=GRAPH_TEXT_SIZES["legend.fontsize"], color="#52514e"
         )
         high += width
 
@@ -3179,7 +3188,7 @@ def plot_final_value_distribution(final_values):
     """
 
     _, axis = new_graph(
-        "Final Value Distribution",
+        "Distribution of Final Portfolio Values",
         f"Distribution of final ({tracked_years[-1]}) values of our "
         f"{portfolio_title()}"
     )
@@ -3222,7 +3231,13 @@ GRAPH_TEXT_SIZES = {
 # Size of each graph window / image, in inches, and the caption's line
 # length in characters before it wraps.
 GRAPH_SIZE = (11, 7)
-GRAPH_CAPTION_WIDTH = 70
+GRAPH_CAPTION_WIDTH = 80
+
+# Font for all graph text (at the sizes above).
+GRAPH_FONT = "Times New Roman"
+
+# Figure number of the first graph ("Figure 2: ..."); the rest follow.
+FIRST_FIGURE_NUMBER = 2
 
 
 def portfolio_title():
@@ -3264,7 +3279,8 @@ def scenario_phrase():
         f"{SCENARIO_START_YEAR}" if SCENARIO_LENGTH == 1
         else f"{SCENARIO_START_YEAR}-{last_year}"
     )
-    return f"{article} {name} scenario ({years})"
+    # Non-breaking space: a wrapped caption never leaves "(2031)" alone.
+    return f"{article} {name} scenario\u00a0({years})"
 
 
 # Figure number of the last graph drawn (see start_figures / new_graph).
@@ -3272,17 +3288,17 @@ _figure_number = 0
 
 
 def start_figures():
-    """Number the next graphs from Figure 1 again."""
+    """Number the next graphs from FIRST_FIGURE_NUMBER again."""
     global _figure_number
-    _figure_number = 0
+    _figure_number = FIRST_FIGURE_NUMBER - 1
 
 
 def new_graph(name, caption):
     """
-    A new window (figure) for one graph, titled
-    "Figure N: <caption> in <scenario>". Graphs are numbered in the
-    order they're drawn since start_figures(). The window is named
-    `name` (the scenario runner also uses it as the file name).
+    A new window (figure) for one graph: `name` as the title at the top
+    (also the window's name, and the scenario runner's file name), and
+    "Figure N: <caption> in <scenario>" underneath. Graphs are numbered
+    in the order they're drawn since start_figures().
 
     Returns:
         (figure, axis)
@@ -3294,6 +3310,11 @@ def new_graph(name, caption):
     import matplotlib.pyplot as plt
 
     plt.rcParams.update(GRAPH_TEXT_SIZES)
+    plt.rcParams.update({
+        "font.family": "serif",
+        "font.serif": [GRAPH_FONT, "Times", "DejaVu Serif"],
+        "mathtext.fontset": "stix",
+    })
     _figure_number += 1
 
     # Constrained layout re-fits the spacing whenever the window is
@@ -3302,8 +3323,14 @@ def new_graph(name, caption):
         figsize=GRAPH_SIZE, layout="constrained", num=name
     )
 
-    title = f"Figure {_figure_number}: {caption} in {scenario_phrase()}"
-    axis.set_title(textwrap.fill(title, GRAPH_CAPTION_WIDTH), loc="left")
+    axis.set_title(name)
+
+    # Constrained layout leaves room for this below the x-axis label.
+    caption = f"Figure {_figure_number}: {caption} in {scenario_phrase()}"
+    figure.supxlabel(
+        textwrap.fill(caption, GRAPH_CAPTION_WIDTH),
+        x=0.01, ha="left", fontsize=GRAPH_TEXT_SIZES["font.size"]
+    )
     return figure, axis
 
 
@@ -3345,8 +3372,7 @@ def plot_results(
 
     _, value_axis = new_graph(
         "Portfolio Value by Year",
-        f"10th, 50th and 90th percentile values of our {portfolio_title()} "
-        f"by year"
+        f"Percentile values of our {portfolio_title()} by year"
     )
 
     for percentile, label, color in percentile_lines:
@@ -3375,7 +3401,7 @@ def plot_results(
     # --------------------------------------------------------
 
     _, stock_axis = new_graph(
-        "Percent in Stocks by Year",
+        "Percent of Portfolio in Stocks",
         f"Average % of our {portfolio_title()} in stocks by year"
     )
 
@@ -3403,14 +3429,14 @@ def plot_results(
             axis.spines[side].set_visible(False)
 
     _, axis = new_graph(
-        "2033 Variable Withdrawal by Percentile",
-        f"2033 variable withdrawal (excluding the regular $50k) by "
-        f"percentile of runs for our {portfolio_title()}"
+        "Variable Withdrawals by Percentile",
+        f"2033 variable withdrawal by percentile of runs for our "
+        f"{portfolio_title()}"
     )
     plot_withdrawal_percentiles(axis, variable_withdrawals)
 
     _, axis = new_graph(
-        "Where the Returns Came From",
+        "Sources of Returns",
         f"Average yearly gains from dividends, bond interest and price "
         f"changes for our {portfolio_title()}"
     )

@@ -37,7 +37,7 @@ import matplotlib
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 
-import monte_carlo_sim_portfolio_v5 as model
+import monte_carlo_sim_portfolio_test as model
 import quarterly_sim
 
 
@@ -88,17 +88,19 @@ def run_scenario(scenario):
     final_values = []
     batch_success_rates = []
     batch_withdrawals = []
+    batch_final_values = []
 
     for _ in range(BATCHES):
         successes = 0
         batch = []
+        batch_finals = []
 
         for _ in range(RUNS_PER_BATCH):
             path = quarterly_sim.simulate_quarterly_path(model, rng)
 
             successes += path["success"]
             batch.append(path["variable_withdrawal"])
-            final_values.append(path["final_value"])
+            batch_finals.append(path["final_value"])
 
             for key in keys:
                 values_by_quarter[key].append(path["quarter_values"][key])
@@ -113,7 +115,9 @@ def run_scenario(scenario):
 
         batch_success_rates.append(successes / RUNS_PER_BATCH)
         batch_withdrawals.append(statistics.mean(batch))
+        batch_final_values.append(statistics.mean(batch_finals))
         withdrawals.extend(batch)
+        final_values.extend(batch_finals)
 
     runs = BATCHES * RUNS_PER_BATCH
     sources_by_year = {
@@ -131,6 +135,16 @@ def run_scenario(scenario):
         "withdrawal_avg": statistics.mean(batch_withdrawals),
         "withdrawal_std": spread(batch_withdrawals),
         "withdrawal_std_per_run": spread(withdrawals),
+        # Final (2042) portfolio value; failed runs count as $0.
+        "final_value_avg": statistics.mean(batch_final_values),
+        "final_value_std": spread(batch_final_values),
+        "final_value_std_per_run": spread(final_values),
+        # Where $0 sits in that spread: how many run-to-run standard
+        # deviations from the average (negative = below it).
+        "final_value_zero_std": (
+            -statistics.mean(final_values) / spread(final_values)
+            if spread(final_values) else 0.0
+        ),
     }
     graphs = (
         values_by_quarter, stock_pct_by_quarter, withdrawals,
@@ -166,7 +180,10 @@ def save_graphs(scenario, graphs):
         if name.endswith(".png"):
             os.remove(os.path.join(folder, name))
 
-    for order, number in enumerate(plt.get_fignums(), start=1):
+    # File numbers match the figure numbers in the captions.
+    for order, number in enumerate(
+        plt.get_fignums(), start=model.FIRST_FIGURE_NUMBER
+    ):
         figure = plt.figure(number)
         # Each window is named after its graph's title.
         words = "".join(
@@ -234,9 +251,27 @@ def main():
             f"{'$' + format(row['withdrawal_std_per_run'], ',.0f'):>16s}"
         )
     print("-" * 92)
+    print(f"{'':18s}{'':22s}{f'Final ({model.tracked_years[-1]}) Portfolio Value':^52s}")
+    print(
+        f"{'Scenario':18s}{'$0 is at':>22s}"
+        f"{'Average':>14s}{'Std':>12s}{'Std per Run':>16s}"
+    )
+    print("-" * 92)
+    for row in rows:
+        print(
+            f"{scenario_label(row['scenario']):18s}"
+            f"{format(row['final_value_zero_std'], '+.2f') + ' std':>22s}"
+            f"{'$' + format(row['final_value_avg'], ',.0f'):>14s}"
+            f"{'$' + format(row['final_value_std'], ',.0f'):>12s}"
+            f"{'$' + format(row['final_value_std_per_run'], ',.0f'):>16s}"
+        )
+    print("-" * 92)
     print("std = standard deviation from batch to batch; std per run = how "
-          "much a single run's withdrawal varies.")
-    print("Variable withdrawals exclude the regular $50k.")
+          "much a single run varies.")
+    print("$0 is at = how many per-run standard deviations a $0 final value "
+          "is from the average.")
+    print("Variable withdrawals exclude the regular $50k; failed runs end "
+          "at $0.")
 
     with open(RESULTS_FILE, "w", newline="", encoding="utf-8") as file:
         writer = csv.DictWriter(file, fieldnames=list(rows[0]))
